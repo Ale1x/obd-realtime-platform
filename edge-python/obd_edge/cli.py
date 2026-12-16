@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
 
     sniff = subparsers.add_parser("sniff", help="Publish raw CAN frames as MQTT events")
     add_common_args(sniff)
+    sniff.add_argument("--quiet", action="store_true", help="Do not print frames to stdout")
 
     scan = subparsers.add_parser("scan-obd", help="Read supported PIDs, VIN and DTCs")
     add_common_args(scan)
@@ -293,17 +294,23 @@ def run_sniff(args: argparse.Namespace) -> int:
             message = bus.recv(timeout=1)
             if message is None:
                 continue
-            publisher.publish_event(
-                {
-                    "schema": "obd.can_frame.v1",
-                    "deviceId": args.device_id,
-                    "ts": time.time(),
-                    "id": message.arbitration_id,
-                    "extended": message.is_extended_id,
-                    "rtr": message.is_remote_frame,
-                    "data": bytes(message.data).hex().upper(),
-                }
-            )
+            event = {
+                "schema": "obd.can_frame.v1",
+                "deviceId": args.device_id,
+                "ts": time.time(),
+                "id": message.arbitration_id,
+                "extended": message.is_extended_id,
+                "rtr": message.is_remote_frame,
+                "data": bytes(message.data).hex().upper(),
+            }
+            if not args.quiet:
+                frame_type = "EXT" if message.is_extended_id else "STD"
+                print(
+                    f"{frame_type} {message.arbitration_id:X} "
+                    f"{message.dlc} {event['data']}",
+                    flush=True,
+                )
+            publisher.publish_event(event)
     except KeyboardInterrupt:
         return 0
     finally:

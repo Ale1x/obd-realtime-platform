@@ -19,6 +19,20 @@ type EgrAnalysis = {
   tone: "neutral" | "ok" | "warn" | "bad";
   notes: string[];
 };
+type RawCanFrame = {
+  id: number;
+  idHex: string;
+  extended: boolean;
+  rtr: boolean;
+  data: string;
+  receivedAt: string;
+};
+type RawCanStats = {
+  total: number;
+  uniqueIds: number;
+  framesPerSecond: number;
+  topIds: Array<{ idHex: string; count: number; sample: string }>;
+};
 
 const signalMeta: Array<{ key: keyof ObdSignals; label: string; unit: string; precision?: number }> = [
   { key: "rpm", label: "RPM", unit: "rpm" },
@@ -67,6 +81,9 @@ function App() {
   const [status, setStatus] = useState("connecting");
   const [message, setMessage] = useState<LiveEnvelope<ObdTelemetryPayload> | null>(null);
   const [events, setEvents] = useState<LiveMessage[]>([]);
+  const [rawFrames, setRawFrames] = useState<RawCanFrame[]>([]);
+  const [rawCounters, setRawCounters] = useState<Record<string, { count: number; sample: string }>>({});
+  const [rawStartedAt, setRawStartedAt] = useState<number | null>(null);
   const [clock, setClock] = useState(Date.now());
 
   useEffect(() => {
@@ -81,7 +98,24 @@ function App() {
         setMessage(parsed as unknown as LiveEnvelope<ObdTelemetryPayload>);
         return;
       }
-      setEvents((current) => [parsed, ...current].slice(0, 8));
+      if (parsed.payload.schema === "obd.can_frame.v1") {
+        const frame = parseRawCanFrame(parsed);
+        if (frame) {
+          setRawStartedAt((current) => current ?? Date.now());
+          setRawFrames((current) => [frame, ...current].slice(0, 80));
+          setRawCounters((current) => {
+            const existing = current[frame.idHex] ?? { count: 0, sample: frame.data };
+            return {
+              ...current,
+              [frame.idHex]: {
+                count: existing.count + 1,
+                sample: frame.data,
+              },
+            };
+          });
+        }
+      }
+      setEvents((current) => [parsed, ...current].slice(0, 80));
     });
 
     return () => socket.close();
@@ -97,6 +131,10 @@ function App() {
   const packetAgeMs = message ? Math.max(0, clock - Date.parse(message.receivedAt)) : null;
   const diagnostic = useMemo(() => summarizeDiagnostics(events), [events]);
   const egrAnalysis = useMemo(() => analyzeEgr(signals), [signals]);
+  const rawStats = useMemo(
+    () => summarizeRawCan(rawCounters, rawStartedAt, clock),
+    [rawCounters, rawStartedAt, clock],
+  );
   const responseRate = health.txRequests
     ? Math.round(((health.obdResponses ?? 0) / health.txRequests) * 100)
     : undefined;
@@ -195,6 +233,42 @@ function App() {
             ))}
           </div>
         </Panel>
+      </section>
+
+      <section className="table-section">
+        <h2>Raw CAN</h2>
+        <div className="raw-summary">
+          <HealthItem label="Frames" value={formatNumber(rawStats.total)} />
+          <HealthItem label="IDs" value={formatNumber(rawStats.uniqueIds)} />
+          <HealthItem label="Rate" value={`${rawStats.framesPerSecond.toFixed(1)} fps`} />
+          <HealthItem label="Mode" value={rawStats.total > 0 ? "sniffing" : "waiting"} tone={rawStats.total > 0 ? "ok" : "neutral"} />
+        </div>
+        <div className="raw-layout">
+          <div>
+            <h3>Top IDs</h3>
+            <div className="raw-id-table">
+              {rawStats.topIds.map((item) => (
+                <div key={item.idHex}>
+                  <strong>{item.idHex}</strong>
+                  <span>{item.count}</span>
+                  <code>{item.sample}</code>
+                </div>
+              ))}
+            </div>
+          </div>
+          <div>
+            <h3>Recent Frames</h3>
+            <div className="raw-frame-table">
+              {rawFrames.slice(0, 24).map((frame, index) => (
+                <div key={`${frame.receivedAt}-${frame.idHex}-${index}`}>
+                  <span>{frame.extended ? "EXT" : "STD"}</span>
+                  <strong>{frame.idHex}</strong>
+                  <code>{frame.data}</code>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       </section>
 
       <section className="table-section">
@@ -350,6 +424,40 @@ function summarizeDiagnostics(events: LiveMessage[]): DiagnosticSummary {
   summary.udsItems = summary.udsItems.slice(0, 16);
   summary.rawResponses = summary.rawResponses.slice(0, 8);
   return summary;
+}
+
+function parseRawCanFrame(message: LiveMessage): RawCanFrame | null {
+  const id = typeof message.payload.id === "number" ? message.payload.id : undefined;
+  const data = stringValue(message.payload.data);
+  if (id === undefined || data === undefined) {
+    return null;
+  }
+  return {
+    id,
+    idHex: id.toString(16).toUpperCase(),
+    extended: Boolean(message.payload.extended),
+    rtr: Boolean(message.payload.rtr),
+    data,
+    receivedAt: message.receivedAt,
+  };
+}
+
+function summarizeRawCan(
+  counters: Record<string, { count: number; sample: string }>,
+  startedAt: number | null,
+  now: number,
+): RawCanStats {
+  const items = Object.entries(counters)
+    .map(([idHex, value]) => ({ idHex, count: value.count, sample: value.sample }))
+    .sort((a, b) => b.count - a.count);
+  const total = items.reduce((sum, item) => sum + item.count, 0);
+  const elapsedSeconds = startedAt ? Math.max(1, (now - startedAt) / 1000) : 1;
+  return {
+    total,
+    uniqueIds: items.length,
+    framesPerSecond: total / elapsedSeconds,
+    topIds: items.slice(0, 12),
+  };
 }
 
 function analyzeEgr(signals: ObdSignals): EgrAnalysis {
